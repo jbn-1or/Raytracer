@@ -3,7 +3,17 @@ name = "raytracer"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+
 [dependencies]
+wgpu = { version = "0.20", optional = true }
+pollster = { version = "0.3", optional = true }
+bytemuck = { version = "1", optional = true }
+minifb = { version = "0.28", default-features = false, features = ["x11"] }
+tempfile = "=3.20.0"
+gltf = "1.4"
+clap = { version = "=4.5.40", features = ["derive"] }
 image = "0.25.6"
 console = "0.15.11"
 tobj = "4"

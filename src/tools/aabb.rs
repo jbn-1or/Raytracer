@@ -106,38 +106,46 @@ impl Aabb {
     }
 
     /// 使用平板法检测光线是否与 AABB 相交
-    pub fn hit(&self, r: &Ray, mut ray_t: Interval) -> bool {
+    pub fn hit(&self, r: &Ray, ray_t: Interval) -> bool {
+        self.entry(r, ray_t).is_some()
+    }
+
+    pub(super) fn half_area(&self) -> f64 {
+        let (x, y, z) = (self.x.size(), self.y.size(), self.z.size());
+        x * y + y * z + z * x
+    }
+
+    #[inline]
+    pub(super) fn entry(&self, r: &Ray, mut ray_t: Interval) -> Option<f64> {
+        if ray_t.min > ray_t.max {
+            return None;
+        }
         let ray_orig = r.origin();
         let ray_dir = r.direction();
 
         for axis in 0..3 {
             let ax = self.axis_interval(axis);
-            let adinv = 1.0 / ray_dir[axis];
-
-            let t0 = (ax.min - ray_orig[axis]) * adinv;
-            let t1 = (ax.max - ray_orig[axis]) * adinv;
-
-            if t0 < t1 {
-                if t0 > ray_t.min {
-                    ray_t.min = t0;
+            if ax.min > ax.max {
+                return None;
+            }
+            let d = ray_dir[axis];
+            if d == 0.0 {
+                if !ax.contains(ray_orig[axis]) {
+                    return None;
                 }
-                if t1 < ray_t.max {
-                    ray_t.max = t1;
-                }
-            } else {
-                if t1 > ray_t.min {
-                    ray_t.min = t1;
-                }
-                if t0 < ray_t.max {
-                    ray_t.max = t0;
-                }
+                continue;
             }
 
-            if ray_t.max <= ray_t.min {
-                return false;
+            let t0 = (ax.min - ray_orig[axis]) / d;
+            let t1 = (ax.max - ray_orig[axis]) / d;
+            ray_t.min = ray_t.min.max(t0.min(t1));
+            ray_t.max = ray_t.max.min(t0.max(t1));
+            // 保留擦过边界的候选交点，由物体自身判断是否命中。
+            if ray_t.max < ray_t.min {
+                return None;
             }
         }
-        true
+        Some(ray_t.min)
     }
 
     /// 空包围盒常量（所有轴区间为空）
@@ -174,5 +182,27 @@ impl std::ops::Add<Aabb> for Vec3 {
     /// Vec3 + Aabb，交换律，委托给 Aabb + Vec3
     fn add(self, bbox: Aabb) -> Aabb {
         bbox + self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_and_grazing_rays() {
+        let bbox = Aabb::new_with_points(Point3::zero(), Point3::new(1.0, 1.0, 1.0));
+        let range = Interval::new(0.0, 5.0);
+        for dx in [0.0, -0.0] {
+            for x in [-0.1, 0.0, 0.5, 1.0, 1.1] {
+                let ray = Ray::new(Point3::new(x, 0.5, 2.0), Vec3::new(dx, 0.0, -1.0));
+                assert_eq!(bbox.hit(&ray, range), (0.0..=1.0).contains(&x));
+                assert!(!bbox.hit(&ray, Interval::new(0.0, 0.9)));
+            }
+        }
+        let ray = Ray::new(Point3::new(-1.0, 0.0, 0.5), Vec3::new(1.0, 1.0, 0.0));
+        assert!(bbox.hit(&ray, range));
+        let diagonal = Ray::new(Point3::zero(), Vec3::new(1.0, 1.0, 1.0));
+        assert!(!Aabb::EMPTY.hit(&diagonal, range));
     }
 }

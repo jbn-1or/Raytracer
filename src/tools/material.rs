@@ -4,24 +4,87 @@ use std::sync::Arc;
 
 use crate::tools::color::Color;
 use crate::tools::hittable::HitRecord;
+use crate::tools::pbr::Pbr;
 use crate::tools::perlin::Perlin;
 use crate::tools::ray::Ray;
 use crate::tools::rtweekend::random_double;
+use crate::tools::sampling::{cosine_direction, cosine_pdf};
 use crate::tools::texture::{SolidColor, Texture};
 use crate::tools::vector3::{Point3, Vec3, dot, random_unit_vector, reflect, refract, unit_vector};
 
+pub enum Bsdf {
+    Lambertian {
+        normal: Vec3,
+        albedo: Color,
+    },
+    Isotropic {
+        albedo: Color,
+    },
+    Pbr {
+        material: Pbr,
+        normal: Vec3,
+        view: Vec3,
+    },
+}
+
+impl Bsdf {
+    pub fn sample(&self) -> Vec3 {
+        match *self {
+            Self::Lambertian { normal, .. } => cosine_direction(normal),
+            Self::Isotropic { .. } => random_unit_vector(),
+            Self::Pbr {
+                material,
+                normal,
+                view,
+            } => material.sample(normal, view),
+        }
+    }
+
+    /// Projected BSDF (or volume phase function) and solid-angle PDF.
+    pub fn evaluate(&self, direction: Vec3) -> (Color, f64) {
+        let (albedo, pdf) = match *self {
+            Self::Lambertian { normal, albedo } => (albedo, cosine_pdf(normal, direction)),
+            Self::Isotropic { albedo } => (albedo, 0.25 * std::f64::consts::FRAC_1_PI),
+            Self::Pbr {
+                material,
+                normal,
+                view,
+            } => return material.evaluate(normal, view, direction),
+        };
+        (albedo * pdf, pdf)
+    }
+}
+
 /// 材质 trait，定义光线与表面交互时的散射行为
 pub trait Material: Send + Sync {
+    fn is_light(&self) -> bool {
+        false
+    }
+
+    fn bsdf(&self, _r_in: &Ray, _rec: &HitRecord) -> Option<Bsdf> {
+        None
+    }
+
     /// 产生散射光线（或说明它吸收了入射光线），若散射，说明光线应该衰减多少
     /// # 返回值：true 表示光线被散射，false 表示光线被吸收
     fn scatter(
         &self,
-        _r_in: &Ray,
-        _rec: &HitRecord,
-        _attenuation: &mut Color,
-        _scattered: &mut Ray,
+        r_in: &Ray,
+        rec: &HitRecord,
+        attenuation: &mut Color,
+        scattered: &mut Ray,
     ) -> bool {
-        false
+        let Some(bsdf) = self.bsdf(r_in, rec) else {
+            return false;
+        };
+        let d = bsdf.sample();
+        let (f, pdf) = bsdf.evaluate(d);
+        if pdf <= 0.0 || !pdf.is_finite() {
+            return false;
+        }
+        *scattered = Ray::new_with_time(rec.p, d, r_in.time());
+        *attenuation = f / pdf;
+        true
     }
 
     /// 返回材质发射（自发光）的颜色
@@ -54,26 +117,11 @@ impl<T: Texture> Lambertian<T> {
 }
 
 impl<T: Texture> Material for Lambertian<T> {
-    /// 计算朗伯材质的散射光线和衰减
-    /// 散射方向 = 法线 + 随机单位向量；若方向退化为零向量则回退为法线方向
-    /// # 返回值：始终返回 true（光线总是被散射，不会吸收）
-    fn scatter(
-        &self,
-        _r_in: &Ray,
-        rec: &HitRecord,
-        attenuation: &mut Color,
-        scattered: &mut Ray,
-    ) -> bool {
-        let mut scatter_direction = rec.normal + random_unit_vector();
-
-        // 捕获退化散射方向（零向量）
-        if scatter_direction.near_zero() {
-            scatter_direction = rec.normal;
-        }
-
-        *scattered = Ray::new_with_time(rec.p, scatter_direction, _r_in.time());
-        *attenuation = self.tex.value(rec.u, rec.v, rec.p);
-        true
+    fn bsdf(&self, _r_in: &Ray, rec: &HitRecord) -> Option<Bsdf> {
+        Some(Bsdf::Lambertian {
+            normal: rec.normal,
+            albedo: self.tex.value(rec.u, rec.v, rec.p),
+        })
     }
 }
 
@@ -120,28 +168,21 @@ impl Material for Metal {
     }
 }
 
-/// 波纹水面材质：在理想镜面反射的基础上，用 Perlin 噪声扰动法线
-/// 产生空间连续的波纹扭曲效果（反射仍然清晰，但形状被扭曲）
-pub struct WaterMetal {
-    /// 材质的反照率（颜色）
-    albedo: Color,
+/// 波纹水面：用 Perlin 噪声扰动反射与折射共用的法线。
+pub struct Water {
+    transmission: Color,
     /// 波纹空间频率（值越大，波纹越密集）
     wave_scale: f64,
-    /// 波纹强度（类似 Metal 的 fuzz，但扰动是空间连续的）
+    /// 波纹强度
     wave_strength: f64,
     /// Perlin 噪声实例，用于生成空间连续的扰动
     noise: Perlin,
 }
 
-impl WaterMetal {
-    /// 创建波纹水面材质
-    /// # 参数
-    /// * `albedo` - 反照率颜色（通常为白色以反射全部光线）
-    /// * `wave_scale` - 波纹空间频率（推荐 5.0 ~ 20.0）
-    /// * `wave_strength` - 波纹强度（类似 fuzz，推荐 0.05 ~ 0.3）
-    pub fn new(albedo: Color, wave_scale: f64, wave_strength: f64) -> Self {
+impl Water {
+    pub fn new(transmission: Color, wave_scale: f64, wave_strength: f64) -> Self {
         Self {
-            albedo,
+            transmission,
             wave_scale,
             wave_strength,
             noise: Perlin::new(),
@@ -149,12 +190,7 @@ impl WaterMetal {
     }
 }
 
-impl Material for WaterMetal {
-    /// 计算波纹水面的散射光线和衰减
-    ///
-    /// 核心思想：用 Perlin 噪声替代 Metal 中的纯随机 fuzz，
-    /// 在击中点 p 的 XZ 方向采样两个噪声值，构造一个空间连续的扰动向量，
-    /// 叠加到理想反射方向，产生波纹扭曲效果。
+impl Material for Water {
     fn scatter(
         &self,
         r_in: &Ray,
@@ -162,8 +198,6 @@ impl Material for WaterMetal {
         attenuation: &mut Color,
         scattered: &mut Ray,
     ) -> bool {
-        let reflected = reflect(r_in.direction(), rec.normal);
-
         // 在击中点 p 的 XZ 平面采样 Perlin 噪声，构造空间连续的扰动
         // 采样点偏移确保两个方向获得不同的噪声值
         let nx = self.noise.noise(&(self.wave_scale * rec.p));
@@ -172,15 +206,18 @@ impl Material for WaterMetal {
             .noise(&(self.wave_scale * (rec.p + Vec3::new(7.31, 3.17, 0.0))));
         let perturbation = Vec3::new(nx, 0.0, nz) * self.wave_strength;
 
-        let mut scattered_dir = unit_vector(reflected) + perturbation;
-        // 如果扰动导致方向退化为零向量，回退到理想反射方向
-        if scattered_dir.near_zero() {
-            scattered_dir = reflected;
-        }
-
-        *scattered = Ray::new_with_time(rec.p, scattered_dir, r_in.time());
-        *attenuation = self.albedo;
-        dot(scattered.direction(), rec.normal) > 0.0
+        let slope = if rec.front_face {
+            perturbation
+        } else {
+            -perturbation
+        };
+        let normal = unit_vector(rec.normal + slope);
+        let incident = unit_vector(r_in.direction());
+        let eta = if rec.front_face { 1.0 / 1.333 } else { 1.333 };
+        let (d, weight) = interface(incident, rec.normal, normal, eta, self.transmission);
+        *scattered = Ray::new_with_time(rec.p, d, r_in.time());
+        *attenuation = weight;
+        true
     }
 }
 
@@ -207,14 +244,8 @@ impl<T: Texture> DiffuseLight<T> {
 }
 
 impl<T: Texture> Material for DiffuseLight<T> {
-    fn scatter(
-        &self,
-        _r_in: &Ray,
-        _rec: &HitRecord,
-        _attenuation: &mut Color,
-        _scattered: &mut Ray,
-    ) -> bool {
-        false
+    fn is_light(&self) -> bool {
+        true
     }
 
     fn emitted(&self, u: f64, v: f64, p: Point3) -> Color {
@@ -235,11 +266,19 @@ impl Dielecric {
     }
 }
 
-/// 使用 Schlick 近似计算菲涅尔反射率，决定反射与折射的能量分配
-fn reflectance(cosine: f64, refraction_index: f64) -> f64 {
-    let mut r0 = (1.0 - refraction_index) / (1.0 + refraction_index);
-    r0 = r0 * r0;
-    r0 + (1.0 - r0) * (1.0 - cosine).powi(5)
+/// Unpolarized Fresnel reflectance, eta = incident IOR / transmitted IOR.
+fn reflectance(cos_i: f64, eta: f64) -> f64 {
+    if eta == 1.0 {
+        return 0.0;
+    }
+    let sin2_t = eta * eta * (1.0 - cos_i * cos_i);
+    if sin2_t >= 1.0 {
+        return 1.0;
+    }
+    let cos_t = (1.0 - sin2_t).sqrt();
+    let rs = (eta * cos_i - cos_t) / (eta * cos_i + cos_t);
+    let rp = (cos_i - eta * cos_t) / (cos_i + eta * cos_t);
+    0.5 * (rs * rs + rp * rp)
 }
 
 /// 各向同性材质，主要用于恒定密度体（Volume）模拟（泛型版本，纹理类型静态分发）
@@ -264,16 +303,35 @@ impl<T: Texture> Isotropic<T> {
 }
 
 impl<T: Texture> Material for Isotropic<T> {
-    fn scatter(
-        &self,
-        r_in: &Ray,
-        rec: &HitRecord,
-        attenuation: &mut Color,
-        scattered: &mut Ray,
-    ) -> bool {
-        *scattered = Ray::new_with_time(rec.p, random_unit_vector(), r_in.time());
-        *attenuation = self.tex.value(rec.u, rec.v, rec.p);
-        true
+    fn bsdf(&self, _r_in: &Ray, rec: &HitRecord) -> Option<Bsdf> {
+        Some(Bsdf::Isotropic {
+            albedo: self.tex.value(rec.u, rec.v, rec.p),
+        })
+    }
+}
+
+fn interface(
+    incident: Vec3,
+    geometric: Vec3,
+    normal: Vec3,
+    eta: f64,
+    tint: Color,
+) -> (Vec3, Color) {
+    // Reject slopes that would reflect or transmit into the wrong medium.
+    let n = if dot(incident, normal) < 0.0
+        && dot(reflect(incident, normal), geometric) > 0.0
+        && (eta <= 1.0 || dot(refract(incident, normal, eta), geometric) < 0.0)
+    {
+        normal
+    } else {
+        geometric
+    };
+    let cos_i = dot(-incident, n).clamp(0.0, 1.0);
+    if random_double() < reflectance(cos_i, eta) {
+        (reflect(incident, n), Color::new(1.0, 1.0, 1.0))
+    } else {
+        // Fresnel cancels the branch PDF; radiance scales across the interface.
+        (refract(incident, n, eta), tint * (eta * eta))
     }
 }
 
@@ -287,97 +345,67 @@ impl Material for Dielecric {
         attenuation: &mut Color,
         scattered: &mut Ray,
     ) -> bool {
-        *attenuation = Color::new(1.0, 1.0, 1.0);
         let ri = if rec.front_face {
             1.0 / self.refraction_index
         } else {
             self.refraction_index
         };
 
-        let unit_direction = unit_vector(r_in.direction());
-        let cos_theta = f64::min(dot(-unit_direction, rec.normal), 1.0);
-        let sin_theta = (1.0 - cos_theta * cos_theta).sqrt();
-
-        let cannot_refract = ri * sin_theta > 1.0;
-        let direction: Vec3 = if cannot_refract || reflectance(cos_theta, ri) > random_double() {
-            reflect(unit_direction, rec.normal)
-        } else {
-            refract(unit_direction, rec.normal, ri)
-        };
-
+        let (direction, weight) = interface(
+            unit_vector(r_in.direction()),
+            rec.normal,
+            rec.normal,
+            ri,
+            Color::new(1.0, 1.0, 1.0),
+        );
+        *attenuation = weight;
         *scattered = Ray::new_with_time(rec.p, direction, r_in.time());
         true
     }
 }
 
-/// 复合材料：外层玻璃 + 内层黑色朗伯体，模拟黑色车漆（Clear Coat）效果
-///
-/// - 外表面命中：正常玻璃折射 + 菲涅尔反射，衰减为白色
-/// - 内表面命中：黑色朗伯体漫反射，衰减为 core_color（极暗灰色），模拟色漆层吸收
-pub struct GlassWithBlackCore {
-    /// 玻璃折射率，默认 1.5
-    refraction_index: f64,
-    /// 内核颜色（黑色朗伯体的反照率），默认极暗灰
-    core_color: Color,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::rtweekend::seed_scene;
 
-impl GlassWithBlackCore {
-    /// 创建新材料，折射率默认为 1.5（典型玻璃折射率），内核为纯黑
-    pub fn new(refraction_index: f64) -> Self {
-        Self {
-            refraction_index,
-            core_color: Color::new(0.0, 0.0, 0.0),
-        }
+    #[test]
+    fn dielectric_fresnel_and_total_internal_reflection() {
+        assert!((reflectance(1.0, 1.0 / 1.5) - 0.04).abs() < 1e-12);
+        assert!((reflectance(0.5, 1.0 / 1.5) - 0.089187).abs() < 1e-6);
+        assert_eq!(reflectance(0.5, 1.5), 1.0);
+        let n = Vec3::new(0.0, 1.0, 0.0);
+        let incident = Vec3::new(0.8, -0.6, 0.0);
+        let (d, weight) = interface(incident, n, n, 1.5, Color::zero());
+        assert_eq!(d, reflect(incident, n));
+        assert_eq!(weight, Color::new(1.0, 1.0, 1.0));
     }
 
-    /// 创建带自定义内核颜色的复合材料
-    pub fn new_with_core(refraction_index: f64, core_color: Color) -> Self {
-        Self {
-            refraction_index,
-            core_color,
-        }
-    }
-}
-
-impl Material for GlassWithBlackCore {
-    fn scatter(
-        &self,
-        r_in: &Ray,
-        rec: &HitRecord,
-        attenuation: &mut Color,
-        scattered: &mut Ray,
-    ) -> bool {
-        if rec.front_face {
-            // 外表面：和 Dielecric 一样的折射/菲涅尔反射行为
-            *attenuation = Color::new(1.0, 1.0, 1.0);
-            let ri = 1.0 / self.refraction_index;
-
-            let unit_direction = unit_vector(r_in.direction());
-            let cos_theta = f64::min(dot(-unit_direction, rec.normal), 1.0);
-            let sin_theta = (1.0 - cos_theta * cos_theta).sqrt();
-
-            let cannot_refract = ri * sin_theta > 1.0;
-            let direction: Vec3 = if cannot_refract || reflectance(cos_theta, ri) > random_double()
-            {
-                reflect(unit_direction, rec.normal)
+    #[test]
+    fn water_refracts_and_tints_only_transmission() {
+        seed_scene(123);
+        let tint = Color::new(0.7, 0.9, 1.0);
+        let water = Water::new(tint, 10.0, 0.0);
+        let ray = Ray::new_with_time(Point3::zero(), Vec3::new(0.6, -0.8, 0.0), 0.3);
+        let hit = HitRecord {
+            normal: Vec3::new(0.0, 1.0, 0.0),
+            front_face: true,
+            ..HitRecord::default()
+        };
+        let mut reflected = 0;
+        for _ in 0..1024 {
+            let mut d = Ray::zero();
+            let mut weight = Color::zero();
+            assert!(water.scatter(&ray, &hit, &mut weight, &mut d));
+            assert_eq!(d.time(), ray.time());
+            if d.direction().y() > 0.0 {
+                reflected += 1;
+                assert_eq!(weight, Color::new(1.0, 1.0, 1.0));
             } else {
-                refract(unit_direction, rec.normal, ri)
-            };
-
-            *scattered = Ray::new_with_time(rec.p, direction, r_in.time());
-            true
-        } else {
-            // 内表面：黑色朗伯体漫反射行为（类似 Lambertian 材质）
-            *attenuation = self.core_color;
-
-            let mut scatter_direction = rec.normal + random_unit_vector();
-
-            if scatter_direction.near_zero() {
-                scatter_direction = rec.normal;
+                assert!((d.direction().x() - 0.6 / 1.333).abs() < 1e-12);
+                assert!((weight - tint / 1.333_f64.powi(2)).length() < 1e-12);
             }
-
-            *scattered = Ray::new_with_time(rec.p, scatter_direction, r_in.time());
-            true
         }
+        assert!((1..60).contains(&reflected));
     }
 }

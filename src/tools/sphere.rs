@@ -6,7 +6,8 @@ use crate::tools::aabb::Aabb;
 use crate::tools::hittable::{HitRecord, Hittable};
 use crate::tools::material::Material;
 use crate::tools::ray::Ray;
-use crate::tools::vector3::{Point3, Vec3, dot};
+use crate::tools::rtweekend::random_double;
+use crate::tools::vector3::{Point3, Vec3, cross, dot, random_unit_vector, unit_vector};
 use std::f64::consts::PI;
 
 pub struct Sphere {
@@ -21,6 +22,12 @@ pub struct Sphere {
 }
 
 impl Sphere {
+    // Rationalized 1 - cos(theta_max) avoids cancellation for distant lights.
+    fn cone_height(&self, distance_sq: f64) -> f64 {
+        let sin_sq = self.radius * self.radius / distance_sq;
+        sin_sq / (1.0 + (1.0 - sin_sq).sqrt())
+    }
+
     /// 创建一个球体，若半径为负数则自动钳位为 0
     pub fn new(static_center: Point3, radius: f64) -> Self {
         let mut r = radius;
@@ -94,6 +101,52 @@ impl Sphere {
 }
 
 impl Hittable for Sphere {
+    fn light_count(&self) -> usize {
+        usize::from(self.radius > 0.0 && self.mat.as_ref().is_some_and(|m| m.is_light()))
+    }
+
+    fn sample_light(&self, origin: Point3, time: f64, index: usize) -> Vec3 {
+        if index >= self.light_count() {
+            return Vec3::zero();
+        }
+        let axis = self.center.at(time) - origin;
+        let distance_sq = axis.length_squared();
+        if distance_sq < self.radius * self.radius {
+            return random_unit_vector();
+        }
+
+        let w = axis / distance_sq.sqrt();
+        let helper = if w.x().abs() > 0.9 {
+            Vec3::new(0.0, 1.0, 0.0)
+        } else {
+            Vec3::new(1.0, 0.0, 0.0)
+        };
+        let u = unit_vector(cross(w, helper));
+        let v = cross(w, u);
+        let h = random_double() * self.cone_height(distance_sq);
+        let (sin, cos) = (2.0 * PI * random_double()).sin_cos();
+        w * (1.0 - h) + (u * cos + v * sin) * (h * (2.0 - h)).sqrt()
+    }
+
+    fn light_pdf(&self, origin: Point3, time: f64, direction: Vec3) -> f64 {
+        let len_sq = direction.length_squared();
+        if self.light_count() == 0 || len_sq == 0.0 || !len_sq.is_finite() {
+            return 0.0;
+        }
+        let axis = self.center.at(time) - origin;
+        let distance_sq = axis.length_squared();
+        let radius_sq = self.radius * self.radius;
+        if distance_sq < radius_sq {
+            return 1.0 / (4.0 * PI);
+        }
+        if dot(axis, direction) <= 0.0
+            || cross(axis, direction).length_squared() > radius_sq * len_sq
+        {
+            return 0.0;
+        }
+        1.0 / (2.0 * PI * self.cone_height(distance_sq))
+    }
+
     /// 检测光线是否与球体相交，若相交则更新 HitRecord
     fn hit(&self, r: &Ray, ray_tmin: f64, ray_tmax: f64, rec: &mut HitRecord) -> bool {
         let current_center: Point3 = self.center.at(r.time());

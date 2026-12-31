@@ -75,6 +75,18 @@ impl<H: Hittable> Translate<H> {
 }
 
 impl<H: Hittable> Hittable for Translate<H> {
+    fn light_count(&self) -> usize {
+        self.object.light_count()
+    }
+
+    fn sample_light(&self, origin: Point3, time: f64, index: usize) -> Vec3 {
+        self.object.sample_light(origin - self.offset, time, index)
+    }
+
+    fn light_pdf(&self, origin: Point3, time: f64, direction: Vec3) -> f64 {
+        self.object.light_pdf(origin - self.offset, time, direction)
+    }
+
     /// 检测光线是否与平移后的物体相交
     /// 实现：将光线向后平移 offset，检测子物体，再将交点向前平移 offset
     fn hit(&self, r: &Ray, ray_tmin: f64, ray_tmax: f64, rec: &mut HitRecord) -> bool {
@@ -152,22 +164,41 @@ impl<H: Hittable> RotateY<H> {
             bbox,
         }
     }
+
+    fn local(&self, v: Vec3) -> Vec3 {
+        Vec3::new(
+            self.cos_theta * v.x() - self.sin_theta * v.z(),
+            v.y(),
+            self.sin_theta * v.x() + self.cos_theta * v.z(),
+        )
+    }
+
+    fn world(&self, v: Vec3) -> Vec3 {
+        Vec3::new(
+            self.cos_theta * v.x() + self.sin_theta * v.z(),
+            v.y(),
+            -self.sin_theta * v.x() + self.cos_theta * v.z(),
+        )
+    }
 }
 
 impl<H: Hittable> Hittable for RotateY<H> {
-    fn hit(&self, r: &Ray, ray_tmin: f64, ray_tmax: f64, rec: &mut HitRecord) -> bool {
-        // 将光线从世界空间变换到对象空间（绕 Y 轴旋转 -θ）
-        let origin = Point3::new(
-            self.cos_theta * r.origin().x() - self.sin_theta * r.origin().z(),
-            r.origin().y(),
-            self.sin_theta * r.origin().x() + self.cos_theta * r.origin().z(),
-        );
+    fn light_count(&self) -> usize {
+        self.object.light_count()
+    }
 
-        let direction = Vec3::new(
-            self.cos_theta * r.direction().x() - self.sin_theta * r.direction().z(),
-            r.direction().y(),
-            self.sin_theta * r.direction().x() + self.cos_theta * r.direction().z(),
-        );
+    fn sample_light(&self, origin: Point3, time: f64, index: usize) -> Vec3 {
+        self.world(self.object.sample_light(self.local(origin), time, index))
+    }
+
+    fn light_pdf(&self, origin: Point3, time: f64, direction: Vec3) -> f64 {
+        self.object
+            .light_pdf(self.local(origin), time, self.local(direction))
+    }
+
+    fn hit(&self, r: &Ray, ray_tmin: f64, ray_tmax: f64, rec: &mut HitRecord) -> bool {
+        let origin = self.local(r.origin());
+        let direction = self.local(r.direction());
 
         let rotated_r = Ray::new_with_time(origin, direction, r.time());
 
@@ -177,17 +208,8 @@ impl<H: Hittable> Hittable for RotateY<H> {
         }
 
         // 将交点从对象空间变换回世界空间（绕 Y 轴旋转 +θ）
-        rec.p = Point3::new(
-            self.cos_theta * rec.p.x() + self.sin_theta * rec.p.z(),
-            rec.p.y(),
-            -self.sin_theta * rec.p.x() + self.cos_theta * rec.p.z(),
-        );
-
-        rec.normal = Vec3::new(
-            self.cos_theta * rec.normal.x() + self.sin_theta * rec.normal.z(),
-            rec.normal.y(),
-            -self.sin_theta * rec.normal.x() + self.cos_theta * rec.normal.z(),
-        );
+        rec.p = self.world(rec.p);
+        rec.normal = self.world(rec.normal);
 
         true
     }
@@ -199,6 +221,22 @@ impl<H: Hittable> Hittable for RotateY<H> {
 
 /// 可被光线击中的物体抽象接口
 pub trait Hittable: Send + Sync {
+    /// Number of sampleable emissive primitives.
+    fn light_count(&self) -> usize {
+        0
+    }
+
+    /// Sample a direction for a uniformly chosen index in 0..light_count().
+    /// Invalid indices return zero. Directions need not be normalized.
+    fn sample_light(&self, origin: Point3, time: f64, index: usize) -> Vec3 {
+        Vec3::zero()
+    }
+
+    /// Uniform mixture density per steradian, independent of occlusion.
+    fn light_pdf(&self, origin: Point3, time: f64, direction: Vec3) -> f64 {
+        0.0
+    }
+
     /// 检测光线是否与物体相交
     fn hit(&self, r: &Ray, ray_tmin: f64, ray_tmax: f64, rec: &mut HitRecord) -> bool {
         false

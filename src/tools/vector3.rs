@@ -217,6 +217,18 @@ pub fn unit_vector(v: Vec3) -> Vec3 {
     v / v.length()
 }
 
+#[test]
+fn orthogonal_basis_and_optics() {
+    let x = Vec3::new(1., 0., 0.);
+    let y = Vec3::new(0., 1., 0.);
+    assert_eq!(dot(x, y), 0.);
+    assert_eq!(cross(x, y), Vec3::new(0., 0., 1.));
+    let incoming = unit_vector(x - y);
+    assert!((incoming.length() - 1.).abs() < 1e-12);
+    assert_eq!(reflect(incoming, y), unit_vector(x + y));
+    assert_eq!(refract(-y, y, 1. / 1.5), -y);
+}
+
 /// 在单位圆中取随机点
 pub fn random_in_unit_disk() -> Vec3 {
     loop {

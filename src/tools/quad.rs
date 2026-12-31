@@ -7,6 +7,7 @@ use crate::tools::hittable::{HitRecord, Hittable};
 use crate::tools::hittable_list::HittableList;
 use crate::tools::material::Material;
 use crate::tools::ray::Ray;
+use crate::tools::rtweekend::random_double;
 use crate::tools::vector3::{Point3, Vec3, cross, dot, unit_vector};
 
 /// 四边形（平行四边形）图元，由起始角点 Q 和两条边向量 u、v 定义
@@ -26,6 +27,7 @@ pub struct Quad {
     bbox: Aabb,
     /// 平面单位法向量
     normal: Vec3,
+    area: f64,
     /// 平面方程常数 D（满足 n·p = D）
     d: f64,
 }
@@ -47,6 +49,7 @@ impl Quad {
             mat: Some(mat as Arc<dyn Material>),
             bbox: Aabb::default(),
             normal,
+            area: n.length(),
             d,
         };
         quad.set_bounding_box();
@@ -73,6 +76,30 @@ impl Quad {
 }
 
 impl Hittable for Quad {
+    fn light_count(&self) -> usize {
+        usize::from(self.area > 0.0 && self.mat.as_ref().is_some_and(|m| m.is_light()))
+    }
+
+    fn sample_light(&self, origin: Point3, _time: f64, index: usize) -> Vec3 {
+        if index >= self.light_count() {
+            return Vec3::zero();
+        }
+        self.Q - origin + self.u * random_double() + self.v * random_double()
+    }
+
+    fn light_pdf(&self, origin: Point3, time: f64, direction: Vec3) -> f64 {
+        let len = direction.length();
+        if self.light_count() == 0 || len == 0.0 || !len.is_finite() {
+            return 0.0;
+        }
+        let ray = Ray::new_with_time(origin, direction / len, time);
+        let mut rec = HitRecord::default();
+        if !self.hit(&ray, 0.0, f64::INFINITY, &mut rec) {
+            return 0.0;
+        }
+        rec.t * rec.t / (self.area * dot(self.normal, ray.direction()).abs())
+    }
+
     /// 检测光线是否与四边形相交
     fn hit(&self, r: &Ray, ray_tmin: f64, ray_tmax: f64, rec: &mut HitRecord) -> bool {
         let denom = dot(self.normal, r.direction());
